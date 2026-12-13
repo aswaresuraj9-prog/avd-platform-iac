@@ -1,0 +1,188 @@
+name: golden-image
+on:
+  pull_request:
+    paths: ['01-golden-image/**', '.github/workflows/golden-image.yml']
+  push:
+    branches: [main]
+    paths: ['01-golden-image/**', '.github/workflows/golden-image.yml']
+  schedule:
+    - cron: '0 3 * * 4'      # Thursdays 03:00 UTC; the guard step keeps only days 10-16 (after Patch Tuesday)
+  workflow_dispatch:
+    inputs:
+      build_image:
+        description: 'Build a new image version now'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_VERSION: '1.9.8'
+  ARM_TENANT_ID: ${{ vars.ARM_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.ARM_SUBSCRIPTION_ID }}
+  IMAGE_RG: rg-avd-image-prod            # must match Terraform locals
+  IMAGE_TEMPLATE: it-avd-win10-22h2-prod
+  GALLERY: gal_avd_prod
+  IMAGE_DEF: win10-22h2-avd-g2
+defaults:
+  run:
+    working-directory: 01-golden-image
+jobs:
+  # ---------------------------------------------------------------- 1. static checks on PRs
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: 01-golden-image
+          framework: terraform
+          soft_fail: true          # change to false once findings are triaged
+  # ---------------------------------------------------------------- 2. plan (read-only identity)
+  plan:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      ARM_CLIENT_ID: ${{ secrets.PLAN_ARM_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.PLAN_ARM_CLIENT_SECRET }}
+    outputs:
+      has_changes: ${{ steps.plan.outputs.exitcode == '2' }}
+      rebuild: ${{ steps.analyse.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - run: terraform init -input=false -backend-config=backend.hcl
+      - id: plan
+        run: |
+          set +e
+          terraform plan -input=false -lock=false -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 1 ]; then exit 1; fi
+           - run: terraform show -no-color tfplan > plan.txt
+      - id: analyse
+        run: |
+          rebuild=$(terraform show -json tfplan | jq -r '[.resource_changes[]?
+            | select(.address=="azapi_resource.image_template")
+            | select(.change.actions | index("create"))] | length > 0')
+          echo "rebuild=$rebuild" >> "$GITHUB_OUTPUT"
+      - name: Plan to job summary
+        run: |
+          {
+            echo '### Terraform plan - golden image'
+            echo '```'
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Plan to pull request comment
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let plan = fs.readFileSync('01-golden-image/plan.txt', 'utf8');
+            if (plan.length > 60000) plan = plan.slice(0, 60000) + '\n... truncated, see job summary';
+            const marker = '<!-- tf-plan-golden-image -->';
+            const fence = '`'.repeat(3);
+            const body = [marker, '### Terraform plan - golden image',
+              '<details><summary>Show plan</summary>', '', fence, plan, fence, '</details>'].join('\n');
+            const params = { ...context.repo, issue_number: context.issue.number };
+            const { data: comments } = await github.rest.issues.listComments(params);
+            const old = comments.find(c => c.body.includes(marker));
+            if (old) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            } else {
+              await github.rest.issues.createComment({ ...params, body });
+            }
+      - name: Keep the reviewed plan for apply
+        if: github.ref == 'refs/heads/main' && steps.plan.outputs.exitcode == '2'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan
+          path: 01-golden-image/tfplan
+          retention-days: 3
+  # ---------------------------------------------------------------- 3. apply after merge to main
+  apply:
+    needs: plan
+    if: >
+      github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      && needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    environment: prod-golden-image                 # <- apply secrets live here (add reviewers here later)
+    concurrency:
+      group: tf-golden-image-apply
+      cancel-in-progress: false
+    env:
+      ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan
+          path: 01-golden-image
+      - run: terraform init -input=false -backend-config=backend.hcl
+      - run: terraform apply -input=false tfplan     # applies exactly what was planned
+  # ---------------------------------------------------------------- 4. build a new image version
+  build-image:
+    needs: [plan, apply]
+    if: >
+      ${{ always() && !cancelled()
+      && needs.plan.result != 'failure' && needs.apply.result != 'failure'
+      && (github.event_name == 'schedule'
+          || (github.event_name == 'workflow_dispatch' && inputs.build_image)
+          || (needs.apply.result == 'success' && needs.plan.outputs.rebuild == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    environment: prod-golden-image-build           # secrets, no reviewers: monthly build is unattended
+     env:
+      ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+    steps:
+      - name: Patch Tuesday guard (scheduled runs only)
+        id: guard
+        if: github.event_name == 'schedule'
+        run: |
+          d=$(date -u +%-d)
+          if [ "$d" -ge 10 ] && [ "$d" -le 16 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Azure login
+        if: steps.guard.outputs.run != 'false'
+        run: |
+          az login --service-principal -u "$ARM_CLIENT_ID" -p "$ARM_CLIENT_SECRET" \
+            --tenant "$ARM_TENANT_ID" > /dev/null
+          az account set --subscription "$ARM_SUBSCRIPTION_ID"
+      - name: Let new role assignments propagate
+        if: steps.guard.outputs.run != 'false' && needs.apply.result == 'success'
+        run: sleep 150
+      - name: Run Image Builder (about 60-90 minutes)
+        if: steps.guard.outputs.run != 'false'
+        run: az image builder run --resource-group "$IMAGE_RG" --name "$IMAGE_TEMPLATE"
+      - name: Report newest gallery version
+        if: steps.guard.outputs.run != 'false'
+        run: |
+          Q="sort_by(@, &publishingProfile.publishedDate)[-1].name"
+          az sig image-version list --resource-group "$IMAGE_RG" --gallery-name "$GALLERY" \
+            --gallery-image-definition "$IMAGE_DEF" --query "$Q" -o tsv | tee -a "$GITHUB_STEP_SUMMARY"
